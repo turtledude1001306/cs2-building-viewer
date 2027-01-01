@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<title>CS2 building viewer</title>
+<meta name="claude:search" content="A 3D viewer for Cities: Skylines II building asset zips. Open a zip, pick a building, then spin, zoom and switch between near and far detail on a phone, tablet or computer.">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<style>
+:root{--bg:#dfe5ea;--panel:#fff;--ink:#17202a;--line:#c5ced6}
+@media (prefers-color-scheme:dark){:root{--bg:#1b2229;--panel:#252e37;--ink:#eef2f5;--line:#3b4753}}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;overflow:hidden;background:var(--bg);color:var(--ink);font:15px system-ui,sans-serif}
+body{display:flex;flex-direction:column;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
+header{display:flex;gap:8px;flex-wrap:wrap;padding:8px;background:var(--panel);border-bottom:1px solid var(--line);align-items:center}
+button,select,label.btn{font:inherit;color:inherit;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:9px 12px;min-height:40px}
+label.btn{font-weight:600;cursor:pointer}
+input[type=file]{position:absolute;width:1px;height:1px;opacity:0}
+#pick{flex:1;min-width:160px}
+main{position:relative;flex:1;min-height:0}
+canvas{display:block;touch-action:none}
+#msg{position:absolute;left:12px;right:12px;bottom:10px;pointer-events:none}
+</style>
+</head>
+<body>
+<header>
+<label class="btn">Open zip<input id="file" type="file" multiple accept=".zip,application/zip"></label>
+<select id="pick" aria-label="Building"><option value="">No buildings yet</option></select>
+<select id="lod" aria-label="Detail"><option value="">Near</option><option value="_LOD1">Middle</option><option value="_LOD2">Far</option></select>
+<button id="front">Front</button><button id="street">Street</button><button id="top">Roof</button>
+<button id="del">Remove</button>
+</header>
+<main id="view"><div id="msg" role="status">Loading buildings…</div></main>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}</script>
+<script type="module">
+import * as THREE from 'three';
+import {OrbitControls} from 'three/addons/controls/OrbitControls.js';
+import {FBXLoader} from 'three/addons/loaders/FBXLoader.js';
+import JSZip from 'https://cdn.jsdelivr.net/npm/jszip@3.10.1/+esm';
+
+const $=i=>document.getElementById(i), view=$('view'), say=t=>$('msg').textContent=t;
+const renderer=new THREE.WebGLRenderer({antialias:true,alpha:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+view.prepend(renderer.domElement);
+const scene=new THREE.Scene(), camera=new THREE.PerspectiveCamera(40,1,.3,4000);
+const controls=new OrbitControls(camera,renderer.domElement);
+scene.add(new THREE.HemisphereLight(0xffffff,0x6b665e,2.2));
+const sun=new THREE.DirectionalLight(0xffffff,1.6); sun.position.set(40,80,60); scene.add(sun);
+let group=null, grid=null, box=new THREE.Box3();
+const draw=()=>renderer.render(scene,camera);
+controls.addEventListener('change',draw);
+new ResizeObserver(()=>{const w=view.clientWidth,h=view.clientHeight;renderer.setSize(w,h);camera.aspect=w/h;camera.updateProjectionMatrix();draw()}).observe(view);
+
+// Saved on this device only, so zips need opening once
+const mem=new Map(), hosted=new Map();   // hosted: buildings stored in this page's own files
+async function unpack(name){
+  const r=await fetch(`models/${name}.json?v=${hosted.get(name).v}`); if(!r.ok)throw new Error('file missing');
+  const out={};
+  for(const [f,b64] of Object.entries(await r.json())){
+    let blob=new Blob([Uint8Array.from(atob(b64),c=>c.charCodeAt(0))]);
+    if(f.endsWith('.fbx'))blob=await new Response(blob.stream().pipeThrough(new DecompressionStream('gzip'))).blob();
+    out[f]=blob;
+  }
+  return out;
+}
+const label=n=>n.replace(/^(EU|NA)_/,'').replace(/_L\d_\d+x\d+$/,'');
+const db=new Promise(res=>{try{const r=indexedDB.open('cs2viewer',1);r.onupgradeneeded=()=>r.result.createObjectStore('b');r.onsuccess=()=>res(r.result);r.onerror=()=>res(null)}catch{res(null)}});
+const tx=async(mode,fn)=>{const d=await db;if(!d)return null;return new Promise(res=>{try{const t=d.transaction('b',mode),q=fn(t.objectStore('b'));t.oncomplete=()=>res(q.result??true);t.onerror=t.onabort=()=>res(null)}catch{res(null)}})};
+
+// A zip may hold many asset folders, or further zips
+async function read(blob,found){
+  const zip=await JSZip.loadAsync(blob), sets={};
+  for(const f of Object.values(zip.files)){
+    if(f.dir||f.name.includes('__MACOSX'))continue;
+    const file=f.name.split('/').pop();
+    if(/\.zip$/i.test(file)){await read(await f.async('blob'),found);continue}
+    const m=file.match(/^(.+?)(?:_LOD[12])?(?:_Win|_Gls)?\.fbx$/i)||file.match(/^(.+?)(?:_LOD2)?_(?:BaseColor|Normal|MaskMap)\.png$/i);
+    if(m)(sets[m[1]]??={})[file]=await f.async('blob');
+  }
+  for(const [name,files] of Object.entries(sets)) if(files[name+'.fbx']) found[name]=files;
+}
+
+function list(select){
+  const groups={};
+  for(const n of [...new Set([...hosted.keys(),...mem.keys()])].sort())(groups[hosted.get(n)?.set??'Opened from zips']??=[]).push(n);
+  const els=Object.keys(groups).sort().map(g=>{const o=document.createElement('optgroup');o.label=g;o.append(...groups[g].map(n=>new Option(label(n),n)));return o});
+  $('pick').replaceChildren(...(els.length?els:[new Option('No buildings yet','')]));
+  if(select)$('pick').value=select;
+}
+
+async function texture(blob,colour){
+  if(!blob)return null;
+  const url=URL.createObjectURL(blob);
+  try{const t=await new THREE.TextureLoader().loadAsync(url);t.anisotropy=8;if(colour)t.colorSpace=THREE.SRGBColorSpace;return t}
+  finally{URL.revokeObjectURL(url)}
+}
+
+function clear(){
+  for(const o of [group,grid]) if(o){scene.remove(o);o.traverse(c=>{c.geometry?.dispose();for(const m of [c.material].flat())if(m){m.map?.dispose();m.normalMap?.dispose();m.dispose()}})}
+  group=grid=null;
+}
+
+let turn=0;
+async function show(refit){
+  const me=++turn, name=$('pick').value, lod=$('lod').value;
+  if(!name){clear();draw();return}
+  say('Loading…');
+  try{
+    const files=mem.get(name)??await unpack(name);
+    if(me!==turn)return;
+    const tex=lod==='_LOD2'?name+'_LOD2_':name+'_';
+    const solid=new THREE.MeshStandardMaterial({map:await texture(files[tex+'BaseColor.png'],true),normalMap:await texture(files[tex+'Normal.png']),roughness:.85});
+    const pane=new THREE.MeshStandardMaterial({color:0x34495a,roughness:.15,metalness:.4});
+    const clearPane=new THREE.MeshStandardMaterial({color:0x8fb3c4,transparent:true,opacity:.35,roughness:.1});
+    const g=new THREE.Group(); let tris=0;
+    for(const [suffix,mat] of [['',solid],['_Win',pane],['_Gls',clearPane]]){
+      const f=files[name+lod+suffix+'.fbx']; if(!f)continue;
+      const o=new FBXLoader().parse(await f.arrayBuffer(),'');
+      o.traverse(c=>{if(c.isMesh){c.material=mat;if(!suffix)tris+=(c.geometry.index?.count??c.geometry.attributes.position.count)/3}});
+      g.add(o);
+    }
+    if(me!==turn)return;
+    clear(); group=g; scene.add(g);
+    box.setFromObject(g);
+    // some FBX readers keep the file's centimetres
+    const lot=name.match(/_(\d+)x(\d+)$/), size=box.getSize(new THREE.Vector3());
+    if(size.y>400){g.scale.setScalar(.01);box.setFromObject(g)}
+    if(lot){const W=lot[1]*8,D=lot[2]*8,p=[];
+      for(let x=-W/2;x<=W/2;x+=8)p.push(x,0,-D/2,x,0,D/2);
+      for(let z=-D/2;z<=D/2;z+=8)p.push(-W/2,0,z,W/2,0,z);
+      grid=new THREE.LineSegments(new THREE.BufferGeometry().setAttribute('position',new THREE.Float32BufferAttribute(p,3)),new THREE.LineBasicMaterial({color:0x7d8a96}));scene.add(grid)}
+    if(refit)aim('front');
+    draw();
+    const s=box.getSize(new THREE.Vector3());
+    say(`${Math.round(tris).toLocaleString('en-GB')} triangles · ${s.x.toFixed(0)} × ${s.z.toFixed(0)} m · ${s.y.toFixed(1)} m high`+(lot?` · plot ${lot[1]}×${lot[2]}`:''));
+  }catch(e){if(me!==turn)return;console.error(e);say('Could not show this building: '+e.message)}
+}
+
+function aim(how){
+  if(!group)return;
+  const c=box.getCenter(new THREE.Vector3()), s=box.getSize(new THREE.Vector3());
+  const fit=Math.max(s.y,s.x/camera.aspect,s.z)*1.6+s.z/2;
+  controls.target.copy(c);
+  if(how==='front')camera.position.set(c.x+fit*.35,c.y+fit*.2,c.z+fit);
+  if(how==='top')camera.position.set(c.x,c.y+fit*1.4,c.z+fit*.25);
+  if(how==='street'){camera.position.set(c.x+s.x*.35,1.7,box.max.z+14);controls.target.set(c.x,Math.min(c.y,8),box.max.z)}
+  controls.update();draw();
+}
+
+$('file').onchange=async e=>{
+  const picked=[...e.target.files]; e.target.value=''; const found={};
+  say('Opening…');
+  for(const f of picked){try{await read(f,found)}catch(err){console.error(err);say(`${f.name} is not a readable zip.`);return}}
+  const names=Object.keys(found);
+  if(!names.length){say('No building assets found in that zip.');return}
+  let kept=true;
+  for(const n of names){mem.set(n,found[n]);kept=(await tx('readwrite',s=>s.put(found[n],n)))&&kept}
+  list(names.sort()[0]); await show(true);
+  if(!kept)say('Opened, but this device did not save them. Open the zip again next time.');
+};
+$('pick').onchange=()=>show(true);
+$('lod').onchange=()=>show(false);
+for(const i of ['front','street','top'])$(i).onclick=()=>aim(i);
+let armed=0;
+$('del').onclick=async()=>{
+  const n=$('pick').value;if(!n)return;
+  if(!mem.has(n)){say('This building is built into the viewer. Ask Claude to remove it.');return}
+  if(Date.now()-armed>3000){armed=Date.now();say('Tap Remove again to delete this building from the viewer.');return}
+  armed=0;mem.delete(n);await tx('readwrite',s=>s.delete(n));list();await show(true);if(!mem.size)say('No buildings saved.');
+};
+
+(async()=>{
+  try{const r=await fetch('models.json',{cache:'no-store'});if(r.ok)for(const [n,i] of Object.entries(await r.json()))hosted.set(n,i)}catch{}
+  const keys=await tx('readonly',s=>s.getAllKeys());
+  if(Array.isArray(keys))for(const k of keys)if(!hosted.has(k))mem.set(k,await tx('readonly',s=>s.get(k)));
+  if(!hosted.size&&!mem.size){say('No buildings added yet.');return}
+  list();await show(true);
+})();
+</script>
+</body>
+</html>
